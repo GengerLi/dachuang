@@ -41,6 +41,8 @@ const SMTP_SECURE = process.env.SMTP_SECURE
 const SMTP_USER = process.env.SMTP_USER || '';
 const SMTP_PASS = process.env.SMTP_PASS || '';
 const SMTP_FROM = process.env.SMTP_FROM || '';
+const AMAP_KEY = (process.env.AMAP_KEY || '').trim();
+const AMAP_SECURITY_JS_CODE = (process.env.AMAP_SECURITY_JS_CODE || '').trim();
 const UPLOAD_DIR = path.join(__dirname, 'uploads');
 const CROPS_DIR = path.join(__dirname, 'dataset', 'crops');
 const OUTPUT_DIR = path.join(__dirname, 'dataset', 'output');
@@ -57,6 +59,7 @@ const CLIENT_ADMIN_FILE = path.join(__dirname, 'admin.js');
 const CLIENT_MOCK_DATA_FILE = path.join(__dirname, 'mock-data.js');
 const CLIENT_REID_WORKBENCH_FILE = path.join(__dirname, 'reid-workbench.js');
 const CLIENT_PLATFORM_INSIGHTS_FILE = path.join(__dirname, 'platform-insights.js');
+const CLIENT_AMAP_SERVICE_FILE = path.join(__dirname, 'amap-service.js');
 const CLIENT_API_CLIENT_FILE = path.join(__dirname, 'api-client.js');
 const CLIENT_REID_API_FILE = path.join(__dirname, 'reid-api.js');
 const DEV_REID_USER_EMAIL_HEADER = 'x-reid-dev-user-email';
@@ -172,6 +175,7 @@ app.get('/javascript/admin.js', serveJavascriptFile(CLIENT_ADMIN_FILE));
 app.get('/javascript/mock-data.js', serveJavascriptFile(CLIENT_MOCK_DATA_FILE));
 app.get('/javascript/reid-workbench.js', serveJavascriptFile(CLIENT_REID_WORKBENCH_FILE));
 app.get('/javascript/platform-insights.js', serveJavascriptFile(CLIENT_PLATFORM_INSIGHTS_FILE));
+app.get('/javascript/amap-service.js', serveJavascriptFile(CLIENT_AMAP_SERVICE_FILE));
 app.get('/javascript/api-client.js', serveJavascriptFile(CLIENT_API_CLIENT_FILE));
 app.get('/javascript/reid-api.js', serveJavascriptFile(CLIENT_REID_API_FILE));
 
@@ -749,9 +753,170 @@ function createDefaultRuntimeStore() {
         version: 1,
         nextUserId: 1,
         nextHistoryId: 1,
+        nextEmailCodeId: 1,
         users: [],
-        reidHistory: []
+        reidHistory: [],
+        emailCodes: []
     };
+}
+
+function ensureRuntimeAuthCollections(store) {
+    if (!Array.isArray(store.users)) {
+        store.users = [];
+    }
+    if (!Array.isArray(store.emailCodes)) {
+        store.emailCodes = [];
+    }
+    if (!Number.isInteger(store.nextUserId) || store.nextUserId < 1) {
+        store.nextUserId = store.users.reduce((maxId, item) => Math.max(maxId, Number(item.id || 0)), 0) + 1;
+    }
+    if (!Number.isInteger(store.nextEmailCodeId) || store.nextEmailCodeId < 1) {
+        store.nextEmailCodeId = store.emailCodes.reduce((maxId, item) => Math.max(maxId, Number(item.id || 0)), 0) + 1;
+    }
+}
+
+function createPendingEmailCodeInStore(store, options) {
+    ensureRuntimeAuthCollections(store);
+
+    const { email, scene, sendIp, userAgent } = options;
+    const now = Date.now();
+    const oneHourAgo = now - 60 * 60 * 1000;
+    const matching = store.emailCodes
+        .filter((item) => item.email === email && item.scene === scene)
+        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime() || Number(b.id) - Number(a.id));
+
+    const latest = matching[0];
+    if (latest && latest.created_at) {
+        const elapsedMs = now - new Date(latest.created_at).getTime();
+        if (elapsedMs < EMAIL_CODE_RESEND_SECONDS * 1000) {
+            throw createHttpError(429, '发送过于频繁，请稍后再试', {
+                retryAfterSec: Math.max(1, Math.ceil((EMAIL_CODE_RESEND_SECONDS * 1000 - elapsedMs) / 1000))
+            });
+        }
+    }
+
+    const emailCount = matching.filter((item) => new Date(item.created_at).getTime() >= oneHourAgo).length;
+    if (emailCount >= EMAIL_CODE_MAX_PER_HOUR) {
+        throw createHttpError(429, '该邮箱发送次数过多，请 1 小时后再试', {
+            retryAfterSec: 3600
+        });
+    }
+
+    if (sendIp) {
+        const ipCount = store.emailCodes.filter(
+            (item) => item.send_ip === sendIp
+                && item.scene === scene
+                && new Date(item.created_at).getTime() >= oneHourAgo
+        ).length;
+        if (ipCount >= EMAIL_CODE_MAX_PER_HOUR) {
+            throw createHttpError(429, '当前网络发送次数过多，请 1 小时后再试', {
+                retryAfterSec: 3600
+            });
+        }
+    }
+
+    const nowIso = new Date(now).toISOString();
+    store.emailCodes.forEach((item) => {
+        if (item.email === email && item.scene === scene && item.status === 'pending') {
+            item.status = 'invalidated';
+            item.invalidated_at = nowIso;
+        }
+    });
+
+    const code = generateEmailVerificationCode();
+    const expiresAt = new Date(now + EMAIL_CODE_TTL_MINUTES * 60 * 1000).toISOString();
+    const record = {
+        id: store.nextEmailCodeId++,
+        email,
+        scene,
+        code_hash: hashEmailVerificationCode(scene, email, code),
+        status: 'pending',
+        attempt_count: 0,
+        max_attempts: EMAIL_CODE_MAX_ATTEMPTS,
+        expires_at: expiresAt,
+        send_ip: sendIp || null,
+        user_agent: userAgent || null,
+        created_at: nowIso,
+        invalidated_at: null,
+        consumed_at: null,
+        verify_ip: null
+    };
+
+    store.emailCodes.push(record);
+    if (store.emailCodes.length > 200) {
+        store.emailCodes = store.emailCodes.slice(-200);
+    }
+
+    return {
+        id: record.id,
+        code,
+        expiresAt: record.expires_at
+    };
+}
+
+function consumePendingEmailCodeInStore(store, options) {
+    ensureRuntimeAuthCollections(store);
+
+    const { email, scene, code, verifyIp } = options;
+    const record = store.emailCodes
+        .filter((item) => item.email === email && item.scene === scene && item.status === 'pending')
+        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime() || Number(b.id) - Number(a.id))[0];
+
+    if (!record) {
+        throw createHttpError(400, '请先获取验证码');
+    }
+
+    const nowIso = new Date().toISOString();
+    const expiresAt = record.expires_at ? new Date(record.expires_at).getTime() : 0;
+    if (expiresAt && expiresAt < Date.now()) {
+        record.status = 'expired';
+        record.invalidated_at = nowIso;
+        throw createHttpError(400, '验证码已过期，请重新获取', { persistStore: true });
+    }
+
+    const currentAttempts = Number(record.attempt_count || 0);
+    const maxAttempts = Number(record.max_attempts || EMAIL_CODE_MAX_ATTEMPTS);
+    if (currentAttempts >= maxAttempts) {
+        record.status = 'locked';
+        record.invalidated_at = nowIso;
+        throw createHttpError(400, '验证码已失效，请重新获取', { persistStore: true });
+    }
+
+    const expectedHash = Buffer.from(record.code_hash, 'hex');
+    const actualHash = Buffer.from(hashEmailVerificationCode(scene, email, code), 'hex');
+    const matched = expectedHash.length === actualHash.length
+        && crypto.timingSafeEqual(expectedHash, actualHash);
+
+    if (!matched) {
+        const nextAttempts = currentAttempts + 1;
+        const nextStatus = nextAttempts >= maxAttempts ? 'locked' : 'pending';
+        record.attempt_count = nextAttempts;
+        record.status = nextStatus;
+        if (nextStatus !== 'pending') {
+            record.invalidated_at = nowIso;
+        }
+        throw createHttpError(
+            400,
+            nextStatus === 'locked' ? '验证码错误次数过多，请重新获取' : '验证码错误',
+            { persistStore: true }
+        );
+    }
+
+    record.status = 'used';
+    record.consumed_at = nowIso;
+    record.verify_ip = verifyIp || null;
+}
+
+async function invalidatePendingEmailCodeInFile(codeId) {
+    await withRuntimeStore(async (store) => {
+        ensureRuntimeAuthCollections(store);
+        const nowIso = new Date().toISOString();
+        const record = store.emailCodes.find((item) => item.id === codeId && item.status === 'pending');
+        if (record) {
+            record.status = 'invalidated';
+            record.invalidated_at = nowIso;
+        }
+    });
 }
 
 async function ensureRuntimeStoreFile() {
@@ -785,9 +950,16 @@ async function writeRuntimeStore(store) {
 
 async function withRuntimeStore(mutator) {
     const store = await readRuntimeStore();
-    const result = await mutator(store);
-    await writeRuntimeStore(store);
-    return result;
+    try {
+        const result = await mutator(store);
+        await writeRuntimeStore(store);
+        return result;
+    } catch (err) {
+        if (err && err.persistStore) {
+            await writeRuntimeStore(store);
+        }
+        throw err;
+    }
 }
 
 function buildAbsoluteUrl(req, routePath) {
@@ -1597,44 +1769,76 @@ app.post('/api/register', asyncHandler(async (req, res) => {
     }
 
     const hashedPassword = await hashPassword(password);
-    const user = await withClient(async (client) => {
-        await client.query('BEGIN');
-        try {
-            const existing = await client.query('SELECT 1 FROM users WHERE email = $1', [email]);
-            if (existing.rowCount > 0) {
+    const user = dataStorageMode === 'file'
+        ? await withRuntimeStore(async (store) => {
+            ensureRuntimeAuthCollections(store);
+            const existing = store.users.find((item) => normalizeEmail(item.email) === email);
+            if (existing) {
                 throw createHttpError(400, '邮箱已注册，请使用其他邮箱');
             }
 
-            await consumePendingEmailCode(client, {
+            consumePendingEmailCodeInStore(store, {
                 email,
                 scene: EMAIL_SCENES.REGISTER,
                 code: emailCode,
                 verifyIp
             });
 
-            const result = await client.query(
-                `INSERT INTO users (
-                    username,
-                    email,
-                    password,
-                    email_verified,
-                    email_verified_at,
-                    usage_count,
-                    last_used,
-                    registration_date
-                )
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-                 RETURNING id, username, email, registration_date`,
-                [username, email, hashedPassword, true, new Date(), 0, null, new Date()]
-            );
+            const nowIso = new Date().toISOString();
+            const created = {
+                id: store.nextUserId++,
+                username,
+                email,
+                password: hashedPassword,
+                email_verified: true,
+                email_verified_at: nowIso,
+                usage_count: 0,
+                last_used: null,
+                registration_date: nowIso,
+                created_at: nowIso,
+                settings: cloneJson(DEFAULT_USER_SETTINGS)
+            };
+            store.users.push(created);
+            return created;
+        })
+        : await withClient(async (client) => {
+            await client.query('BEGIN');
+            try {
+                const existing = await client.query('SELECT 1 FROM users WHERE email = $1', [email]);
+                if (existing.rowCount > 0) {
+                    throw createHttpError(400, '邮箱已注册，请使用其他邮箱');
+                }
 
-            await client.query('COMMIT');
-            return firstNormalizedRow(result);
-        } catch (err) {
-            await client.query('ROLLBACK');
-            throw err;
-        }
-    });
+                await consumePendingEmailCode(client, {
+                    email,
+                    scene: EMAIL_SCENES.REGISTER,
+                    code: emailCode,
+                    verifyIp
+                });
+
+                const result = await client.query(
+                    `INSERT INTO users (
+                        username,
+                        email,
+                        password,
+                        email_verified,
+                        email_verified_at,
+                        usage_count,
+                        last_used,
+                        registration_date
+                    )
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                     RETURNING id, username, email, registration_date`,
+                    [username, email, hashedPassword, true, new Date(), 0, null, new Date()]
+                );
+
+                await client.query('COMMIT');
+                return firstNormalizedRow(result);
+            } catch (err) {
+                await client.query('ROLLBACK');
+                throw err;
+            }
+        });
 
     res.json({
         success: true,
@@ -1662,6 +1866,46 @@ app.post('/api/register/email-code/send', asyncHandler(async (req, res) => {
     }
 
     assertMailerConfigured();
+
+    if (dataStorageMode === 'file') {
+        const existingStore = await readRuntimeStore();
+        ensureRuntimeAuthCollections(existingStore);
+        if (existingStore.users.some((item) => normalizeEmail(item.email) === email)) {
+            res.json({
+                success: true,
+                msg: '如果该邮箱尚未注册，验证码已发送，请查收邮箱',
+                retryAfterSec: EMAIL_CODE_RESEND_SECONDS,
+                expireInSec: EMAIL_CODE_TTL_MINUTES * 60
+            });
+            return;
+        }
+
+        const issuedCode = await withRuntimeStore(async (store) => createPendingEmailCodeInStore(store, {
+            email,
+            scene: EMAIL_SCENES.REGISTER,
+            sendIp,
+            userAgent
+        }));
+
+        try {
+            await sendEmailVerificationCode({
+                email,
+                scene: EMAIL_SCENES.REGISTER,
+                code: issuedCode.code
+            });
+        } catch (err) {
+            await invalidatePendingEmailCodeInFile(issuedCode.id);
+            throw err;
+        }
+
+        res.json({
+            success: true,
+            msg: '验证码已发送，请查收邮箱',
+            retryAfterSec: EMAIL_CODE_RESEND_SECONDS,
+            expireInSec: EMAIL_CODE_TTL_MINUTES * 60
+        });
+        return;
+    }
 
     const existingResult = await pool.query('SELECT 1 FROM users WHERE email = $1', [email]);
     if (existingResult.rowCount > 0) {
@@ -1723,44 +1967,71 @@ app.post('/api/login', asyncHandler(async (req, res) => {
         throw createHttpError(400, '请输入用户名/邮箱和密码');
     }
 
-    const user = await withClient(async (client) => {
-        const result = await client.query(
-            `SELECT id, username, email, password, usage_count, last_used, registration_date, settings
-             FROM users
-             WHERE username = $1 OR LOWER(email) = $2
-             ORDER BY created_at DESC, id DESC`,
-            [loginName, loginName.toLowerCase()]
-        );
+    const user = dataStorageMode === 'file'
+        ? await withRuntimeStore(async (store) => {
+            ensureRuntimeAuthCollections(store);
+            const candidates = store.users
+                .filter((row) => row.username === loginName || normalizeEmail(row.email) === loginName.toLowerCase())
+                .sort((a, b) => Number(b.id || 0) - Number(a.id || 0));
 
-        const users = normalizeRows(result.rows);
-        let matchedUser = null;
-        for (const row of users) {
-            // eslint-disable-next-line no-await-in-loop
-            if (await verifyPassword(password, row.password)) {
-                matchedUser = row;
-                break;
+            let matchedUser = null;
+            for (const row of candidates) {
+                // eslint-disable-next-line no-await-in-loop
+                if (row.password && await verifyPassword(password, row.password)) {
+                    matchedUser = row;
+                    break;
+                }
             }
-        }
 
-        if (!matchedUser) {
-            return null;
-        }
+            if (!matchedUser) {
+                return null;
+            }
 
-        await client.query('UPDATE users SET last_used = NOW() WHERE id = $1', [matchedUser.id]);
+            matchedUser.last_used = new Date().toISOString();
+            if (!isScryptHash(matchedUser.password)) {
+                matchedUser.password = await hashPassword(password);
+            }
 
-        if (!isScryptHash(matchedUser.password)) {
-            const migratedPassword = await hashPassword(password);
-            await client.query('UPDATE users SET password = $1 WHERE id = $2', [migratedPassword, matchedUser.id]);
-        }
+            return cloneJson(matchedUser);
+        })
+        : await withClient(async (client) => {
+            const result = await client.query(
+                `SELECT id, username, email, password, usage_count, last_used, registration_date, settings
+                 FROM users
+                 WHERE username = $1 OR LOWER(email) = $2
+                 ORDER BY created_at DESC, id DESC`,
+                [loginName, loginName.toLowerCase()]
+            );
 
-        const refreshed = await client.query(
-            `SELECT id, username, email, usage_count, last_used, registration_date, settings
-             FROM users WHERE id = $1`,
-            [matchedUser.id]
-        );
+            const users = normalizeRows(result.rows);
+            let matchedUser = null;
+            for (const row of users) {
+                // eslint-disable-next-line no-await-in-loop
+                if (await verifyPassword(password, row.password)) {
+                    matchedUser = row;
+                    break;
+                }
+            }
 
-        return firstNormalizedRow(refreshed);
-    });
+            if (!matchedUser) {
+                return null;
+            }
+
+            await client.query('UPDATE users SET last_used = NOW() WHERE id = $1', [matchedUser.id]);
+
+            if (!isScryptHash(matchedUser.password)) {
+                const migratedPassword = await hashPassword(password);
+                await client.query('UPDATE users SET password = $1 WHERE id = $2', [migratedPassword, matchedUser.id]);
+            }
+
+            const refreshed = await client.query(
+                `SELECT id, username, email, usage_count, last_used, registration_date, settings
+                 FROM users WHERE id = $1`,
+                [matchedUser.id]
+            );
+
+            return firstNormalizedRow(refreshed);
+        });
 
     if (!user) {
         throw createHttpError(401, '用户名/邮箱或密码错误');
@@ -1789,6 +2060,17 @@ app.get('/api/check-email', asyncHandler(async (req, res) => {
 
     if (!email) {
         throw createHttpError(400, '请输入邮箱');
+    }
+
+    if (dataStorageMode === 'file') {
+        const store = await readRuntimeStore();
+        ensureRuntimeAuthCollections(store);
+        const exists = store.users.some((item) => normalizeEmail(item.email) === email);
+        res.json({
+            exists,
+            msg: exists ? '邮箱已注册' : '邮箱可用'
+        });
+        return;
     }
 
     const result = await pool.query('SELECT 1 FROM users WHERE email = $1', [email]);
@@ -1849,6 +2131,33 @@ app.post('/api/reset-password', asyncHandler(async (req, res) => {
 
     const hashedPassword = await hashPassword(newPassword);
 
+    if (dataStorageMode === 'file') {
+        await withRuntimeStore(async (store) => {
+            ensureRuntimeAuthCollections(store);
+            const targetUsers = store.users.filter((item) => normalizeEmail(item.email) === email);
+            if (targetUsers.length === 0) {
+                throw createHttpError(400, '验证码无效或邮箱不存在');
+            }
+
+            consumePendingEmailCodeInStore(store, {
+                email,
+                scene: EMAIL_SCENES.RESET_PASSWORD,
+                code: emailCode,
+                verifyIp
+            });
+
+            targetUsers.forEach((item) => {
+                item.password = hashedPassword;
+            });
+        });
+
+        res.json({
+            success: true,
+            msg: '密码重置成功，请使用新密码登录'
+        });
+        return;
+    }
+
     await withClient(async (client) => {
         await client.query('BEGIN');
         try {
@@ -1900,6 +2209,46 @@ app.post('/api/reset-password/email-code/send', asyncHandler(async (req, res) =>
     }
 
     assertMailerConfigured();
+
+    if (dataStorageMode === 'file') {
+        const existingStore = await readRuntimeStore();
+        ensureRuntimeAuthCollections(existingStore);
+        if (!existingStore.users.some((item) => normalizeEmail(item.email) === email)) {
+            res.json({
+                success: true,
+                msg: '如果该邮箱已注册，验证码已发送，请查收邮箱',
+                retryAfterSec: EMAIL_CODE_RESEND_SECONDS,
+                expireInSec: EMAIL_CODE_TTL_MINUTES * 60
+            });
+            return;
+        }
+
+        const issuedCode = await withRuntimeStore(async (store) => createPendingEmailCodeInStore(store, {
+            email,
+            scene: EMAIL_SCENES.RESET_PASSWORD,
+            sendIp,
+            userAgent
+        }));
+
+        try {
+            await sendEmailVerificationCode({
+                email,
+                scene: EMAIL_SCENES.RESET_PASSWORD,
+                code: issuedCode.code
+            });
+        } catch (err) {
+            await invalidatePendingEmailCodeInFile(issuedCode.id);
+            throw err;
+        }
+
+        res.json({
+            success: true,
+            msg: '验证码已发送，请查收邮箱',
+            retryAfterSec: EMAIL_CODE_RESEND_SECONDS,
+            expireInSec: EMAIL_CODE_TTL_MINUTES * 60
+        });
+        return;
+    }
 
     const userResult = await pool.query(
         'SELECT id FROM users WHERE email = $1 ORDER BY created_at DESC, id DESC LIMIT 1',
@@ -1958,6 +2307,23 @@ app.post('/api/reset-password/email-code/send', asyncHandler(async (req, res) =>
 }));
 
 app.get('/api/user/profile', requireRole('user'), asyncHandler(async (req, res) => {
+    if (dataStorageMode === 'file') {
+        const store = await readRuntimeStore();
+        ensureRuntimeAuthCollections(store);
+        const found = store.users.find(
+            (item) => Number(item.id) === Number(req.auth.userId)
+                && normalizeEmail(item.email) === normalizeEmail(req.auth.email)
+        );
+        if (!found) {
+            throw createHttpError(404, '用户不存在');
+        }
+        res.json({
+            success: true,
+            user: toUserResponse(found)
+        });
+        return;
+    }
+
     const result = await pool.query(
         `SELECT id, username, email, usage_count, last_used, registration_date, settings
          FROM users WHERE id = $1 AND email = $2`,
@@ -2265,6 +2631,23 @@ app.get('/api/image/:id', requireRole('admin'), asyncHandler(async (req, res) =>
 }));
 
 app.get('/api/user/settings', requireRole('user'), asyncHandler(async (req, res) => {
+    if (dataStorageMode === 'file') {
+        const store = await readRuntimeStore();
+        ensureRuntimeAuthCollections(store);
+        const found = store.users.find(
+            (item) => Number(item.id) === Number(req.auth.userId)
+                && normalizeEmail(item.email) === normalizeEmail(req.auth.email)
+        );
+        if (!found) {
+            throw createHttpError(404, '用户不存在');
+        }
+        res.json({
+            success: true,
+            settings: found.settings || DEFAULT_USER_SETTINGS
+        });
+        return;
+    }
+
     const result = await pool.query(
         'SELECT settings FROM users WHERE id = $1 AND email = $2',
         [req.auth.userId, req.auth.email]
@@ -2287,6 +2670,28 @@ app.put('/api/user/settings', requireRole('user'), asyncHandler(async (req, res)
         throw createHttpError(400, '参数不完整');
     }
 
+    if (dataStorageMode === 'file') {
+        const updatedSettings = await withRuntimeStore(async (store) => {
+            ensureRuntimeAuthCollections(store);
+            const found = store.users.find(
+                (item) => Number(item.id) === Number(req.auth.userId)
+                    && normalizeEmail(item.email) === normalizeEmail(req.auth.email)
+            );
+            if (!found) {
+                throw createHttpError(404, '用户不存在');
+            }
+            found.settings = cloneJson(settings);
+            return found.settings;
+        });
+
+        res.json({
+            success: true,
+            msg: '设置更新成功',
+            settings: updatedSettings || DEFAULT_USER_SETTINGS
+        });
+        return;
+    }
+
     const result = await pool.query(
         'UPDATE users SET settings = $1 WHERE id = $2 AND email = $3 RETURNING settings',
         [settings, req.auth.userId, req.auth.email]
@@ -2303,7 +2708,40 @@ app.put('/api/user/settings', requireRole('user'), asyncHandler(async (req, res)
     });
 }));
 
+app.get('/api/config/map', (req, res) => {
+    res.json({
+        success: true,
+        amap: {
+            key: AMAP_KEY,
+            securityJsCode: AMAP_SECURITY_JS_CODE,
+            scenicName: '乌鲁木齐红山公园景区',
+            city: '乌鲁木齐市',
+            center: [87.60435, 43.80815],
+            zoom: 16
+        }
+    });
+});
+
 app.get('/api/health', asyncHandler(async (req, res) => {
+    if (dataStorageMode === 'file') {
+        const store = await readRuntimeStore();
+        ensureRuntimeAuthCollections(store);
+        const uniqueNames = new Set(store.users.map((item) => item.username).filter(Boolean));
+        res.json({
+            status: 'OK',
+            message: '服务器运行正常（当前为本地文件存储回退模式）',
+            storageMode: 'file',
+            database: {
+                connected: false,
+                userCount: store.users.length,
+                uniqueUsernames: uniqueNames.size,
+                allowDuplicateUsernames: true
+            },
+            timestamp: new Date().toISOString()
+        });
+        return;
+    }
+
     const [userCount, uniqueUsernames] = await Promise.all([
         pool.query('SELECT COUNT(*) AS count FROM users'),
         pool.query('SELECT COUNT(DISTINCT username) AS count FROM users')

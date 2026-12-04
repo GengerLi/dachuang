@@ -15,6 +15,7 @@
     var MOCK = window.REID_MOCK_DATA || {};
     var REID_WORKBENCH = window.REID_WORKBENCH || {};
     var PLATFORM_INSIGHTS = window.PLATFORM_INSIGHTS || {};
+    var AMAP_SERVICE = window.REID_AMAP_SERVICE || {};
     var REID_API = window.REID_API || {};
 
     function deepClone(value) {
@@ -712,6 +713,22 @@
                 reidState: createInitialReidState(normalizedSettings),
                 selectedMonitoringZoneName: ((((MOCK.monitoring || {}).heatmapZones) || [])[0] || {}).name || '',
                 selectedMonitoringTimelineIndex: 0,
+                monitoringMapType: 'standard',
+                monitoringMapShowHeat: true,
+                monitoringMapShowCameras: true,
+                monitoringMapStatus: 'idle',
+                monitoringMapError: '',
+                trajectoryMapType: 'standard',
+                trajectoryMapStatus: 'idle',
+                trajectoryMapError: '',
+                trajectoryPlaying: false,
+                selectedTrajectorySeq: null,
+                amapConfigForm: {
+                    key: '',
+                    securityJsCode: '',
+                    source: 'default',
+                    scenicName: ((PLATFORM_INSIGHTS.SCENIC_MAP_META || {}).scenicName) || '乌鲁木齐红山公园景区'
+                },
                 showHistoryDetail: false,
                 selectedRecord: null,
                 detailLoading: false,
@@ -930,6 +947,25 @@
                 }
 
                 return [];
+            },
+
+            monitoringCamerasMap: function () {
+                if (PLATFORM_INSIGHTS.buildMonitoringCamerasMap) {
+                    return PLATFORM_INSIGHTS.buildMonitoringCamerasMap(this.monitoringCameras);
+                }
+
+                return [];
+            },
+
+            amapConfigSourceText: function () {
+                var sourceMap = {
+                    url: 'URL 参数覆盖',
+                    local: '页面自定义保存',
+                    server: '服务端环境变量 (.env)',
+                    default: '默认预置配置'
+                };
+
+                return sourceMap[this.amapConfigForm.source] || '默认预置配置';
             },
 
             selectedMonitoringZone: function () {
@@ -1667,6 +1703,8 @@
             },
 
             logout: function () {
+                this.destroyMonitoringMap();
+                this.destroyTrajectoryMap();
                 this.queueToast('已退出平台。', 'info');
                 this.isLoggedIn = false;
                 this.isPreviewMode = false;
@@ -1695,7 +1733,9 @@
                 }
 
                 if (actionKey === 'refresh-monitoring') {
-                    this.queueToast('实时监测视图已刷新。', 'success');
+                    this.initOrUpdateMonitoringMap(false);
+                    this.fitMonitoringMap();
+                    this.queueToast('实时监测视图与高德地图已刷新。', 'success');
                     return;
                 }
 
@@ -1980,10 +2020,316 @@
 
             selectMonitoringZone: function (zoneName) {
                 this.selectedMonitoringZoneName = zoneName;
+                if (this._monitoringMapCtrl) {
+                    this._monitoringMapCtrl.highlightZone(zoneName, true);
+                }
             },
 
             selectMonitoringTimeline: function (index) {
                 this.selectedMonitoringTimelineIndex = index;
+            },
+
+            loadAmapConfigMeta: function () {
+                var self = this;
+                if (!AMAP_SERVICE.resolveConfig) {
+                    return;
+                }
+
+                AMAP_SERVICE.resolveConfig({ baseUrl: self.apiBaseUrl }).then(function (config) {
+                    self.amapConfigForm = {
+                        key: config.key || '',
+                        securityJsCode: config.securityJsCode || '',
+                        source: config.source || 'default',
+                        scenicName: config.scenicName || '乌鲁木齐红山公园景区'
+                    };
+                }).catch(function (error) {
+                    console.warn('[amap] 读取高德地图配置失败:', error);
+                });
+            },
+
+            saveAmapConfig: function () {
+                if (!AMAP_SERVICE.saveLocalConfig) {
+                    return;
+                }
+
+                if (!this.amapConfigForm.key) {
+                    this.queueToast('请输入有效的高德 Web 端 Key。', 'warning');
+                    return;
+                }
+
+                AMAP_SERVICE.saveLocalConfig({
+                    key: this.amapConfigForm.key,
+                    securityJsCode: this.amapConfigForm.securityJsCode
+                });
+                this.queueToast('高德地图配置已保存，正在刷新页面以加载新配置...', 'success');
+                setTimeout(function () {
+                    window.location.reload();
+                }, 450);
+            },
+
+            resetAmapConfig: function () {
+                if (!AMAP_SERVICE.clearLocalConfig) {
+                    return;
+                }
+
+                AMAP_SERVICE.clearLocalConfig();
+                this.queueToast('已恢复默认高德地图配置，正在刷新页面...', 'info');
+                setTimeout(function () {
+                    window.location.reload();
+                }, 450);
+            },
+
+            destroyMonitoringMap: function () {
+                this._monitoringMapToken = (this._monitoringMapToken || 0) + 1;
+                if (this._monitoringMapCtrl) {
+                    this._monitoringMapCtrl.destroy();
+                    this._monitoringMapCtrl = null;
+                }
+                this._monitoringMapEl = null;
+                this.monitoringMapStatus = 'idle';
+                this.monitoringMapError = '';
+            },
+
+            initOrUpdateMonitoringMap: function (forceRecreate) {
+                var self = this;
+
+                if (!self.isLoggedIn || self.currentRoute !== 'monitoring' || !AMAP_SERVICE.createMonitoringMap) {
+                    return;
+                }
+
+                self.$nextTick(function () {
+                    var container = self.$refs.monitoringAmapContainer;
+                    var token;
+
+                    if (!container) {
+                        return;
+                    }
+
+                    if (self._monitoringMapCtrl && self._monitoringMapEl === container && !forceRecreate) {
+                        self._monitoringMapCtrl.render({
+                            zones: self.monitoringHeatmapMap,
+                            cameras: self.monitoringCamerasMap,
+                            selectedZoneName: self.selectedMonitoringZoneName,
+                            fitView: false
+                        });
+                        self._monitoringMapCtrl.resize();
+                        self.monitoringMapStatus = 'ready';
+                        return;
+                    }
+
+                    if (self._monitoringMapCtrl) {
+                        self._monitoringMapCtrl.destroy();
+                        self._monitoringMapCtrl = null;
+                    }
+
+                    self._monitoringMapToken = (self._monitoringMapToken || 0) + 1;
+                    token = self._monitoringMapToken;
+                    self.monitoringMapStatus = 'loading';
+                    self.monitoringMapError = '';
+
+                    AMAP_SERVICE.createMonitoringMap(container, {
+                        baseUrl: self.apiBaseUrl,
+                        onSelectZone: function (zoneName) {
+                            self.selectedMonitoringZoneName = zoneName;
+                        }
+                    }).then(function (ctrl) {
+                        if (!ctrl) {
+                            return;
+                        }
+
+                        if (token !== self._monitoringMapToken || !self.isLoggedIn || self.currentRoute !== 'monitoring') {
+                            ctrl.destroy();
+                            return;
+                        }
+
+                        self._monitoringMapCtrl = ctrl;
+                        self._monitoringMapEl = container;
+                        ctrl.setMapType(self.monitoringMapType);
+                        ctrl.setHeatLayerVisible(self.monitoringMapShowHeat);
+                        ctrl.setCamerasVisible(self.monitoringMapShowCameras);
+                        ctrl.render({
+                            zones: self.monitoringHeatmapMap,
+                            cameras: self.monitoringCamerasMap,
+                            selectedZoneName: self.selectedMonitoringZoneName,
+                            fitView: true
+                        });
+                        self.monitoringMapStatus = 'ready';
+                    }).catch(function (error) {
+                        if (token !== self._monitoringMapToken) {
+                            return;
+                        }
+                        self.monitoringMapStatus = 'error';
+                        self.monitoringMapError = (error && error.message) || '高德地图加载失败';
+                    });
+                });
+            },
+
+            setMonitoringMapType: function (type) {
+                this.monitoringMapType = type === 'satellite' ? 'satellite' : 'standard';
+                if (this._monitoringMapCtrl) {
+                    this._monitoringMapCtrl.setMapType(this.monitoringMapType);
+                }
+            },
+
+            toggleMonitoringHeatLayer: function () {
+                this.monitoringMapShowHeat = !this.monitoringMapShowHeat;
+                if (this._monitoringMapCtrl) {
+                    this._monitoringMapCtrl.setHeatLayerVisible(this.monitoringMapShowHeat);
+                }
+            },
+
+            toggleMonitoringCamerasLayer: function () {
+                this.monitoringMapShowCameras = !this.monitoringMapShowCameras;
+                if (this._monitoringMapCtrl) {
+                    this._monitoringMapCtrl.setCamerasVisible(this.monitoringMapShowCameras);
+                }
+            },
+
+            fitMonitoringMap: function () {
+                if (this._monitoringMapCtrl) {
+                    this._monitoringMapCtrl.fitView();
+                }
+            },
+
+            destroyTrajectoryMap: function () {
+                this._trajectoryMapToken = (this._trajectoryMapToken || 0) + 1;
+                this.trajectoryPlaying = false;
+                if (this._trajectoryMapCtrl) {
+                    this._trajectoryMapCtrl.destroy();
+                    this._trajectoryMapCtrl = null;
+                }
+                this._trajectoryMapEl = null;
+                this.trajectoryMapStatus = 'idle';
+                this.trajectoryMapError = '';
+            },
+
+            initOrUpdateTrajectoryMap: function (forceRecreate) {
+                var self = this;
+
+                if (!self.isLoggedIn || self.currentRoute !== 'reid' || !AMAP_SERVICE.createTrajectoryMap) {
+                    return;
+                }
+
+                if (!self.reidState.trajectory || self.reidState.trajectory.length === 0) {
+                    self.destroyTrajectoryMap();
+                    self.selectedTrajectorySeq = null;
+                    return;
+                }
+
+                self.$nextTick(function () {
+                    var container = self.$refs.trajectoryAmapContainer;
+                    var model = self.reidTrajectoryMap;
+                    var defaultSeq = model.nodes.length > 0 ? model.nodes[model.nodes.length - 1].seq : null;
+                    var token;
+
+                    if (!container) {
+                        return;
+                    }
+
+                    self.trajectoryPlaying = false;
+                    self.selectedTrajectorySeq = defaultSeq;
+
+                    if (self._trajectoryMapCtrl && self._trajectoryMapEl === container && !forceRecreate) {
+                        self._trajectoryMapCtrl.render(model, defaultSeq);
+                        self._trajectoryMapCtrl.resize();
+                        self.trajectoryMapStatus = 'ready';
+                        return;
+                    }
+
+                    if (self._trajectoryMapCtrl) {
+                        self._trajectoryMapCtrl.destroy();
+                        self._trajectoryMapCtrl = null;
+                    }
+
+                    self._trajectoryMapToken = (self._trajectoryMapToken || 0) + 1;
+                    token = self._trajectoryMapToken;
+                    self.trajectoryMapStatus = 'loading';
+                    self.trajectoryMapError = '';
+
+                    AMAP_SERVICE.createTrajectoryMap(container, {
+                        baseUrl: self.apiBaseUrl,
+                        onSelectNode: function (node) {
+                            self.selectedTrajectorySeq = node ? node.seq : null;
+                        }
+                    }).then(function (ctrl) {
+                        if (!ctrl) {
+                            return;
+                        }
+
+                        if (
+                            token !== self._trajectoryMapToken
+                            || !self.isLoggedIn
+                            || self.currentRoute !== 'reid'
+                            || !self.reidState.trajectory
+                            || self.reidState.trajectory.length === 0
+                        ) {
+                            ctrl.destroy();
+                            return;
+                        }
+
+                        self._trajectoryMapCtrl = ctrl;
+                        self._trajectoryMapEl = container;
+                        ctrl.setMapType(self.trajectoryMapType);
+                        ctrl.render(self.reidTrajectoryMap, defaultSeq);
+                        self.trajectoryMapStatus = 'ready';
+                    }).catch(function (error) {
+                        if (token !== self._trajectoryMapToken) {
+                            return;
+                        }
+                        self.trajectoryMapStatus = 'error';
+                        self.trajectoryMapError = (error && error.message) || '高德轨迹地图加载失败';
+                    });
+                });
+            },
+
+            setTrajectoryMapType: function (type) {
+                this.trajectoryMapType = type === 'satellite' ? 'satellite' : 'standard';
+                if (this._trajectoryMapCtrl) {
+                    this._trajectoryMapCtrl.setMapType(this.trajectoryMapType);
+                }
+            },
+
+            fitTrajectoryMap: function () {
+                if (this._trajectoryMapCtrl) {
+                    this._trajectoryMapCtrl.fitView();
+                }
+            },
+
+            focusTrajectoryNode: function (node) {
+                if (!node) {
+                    return;
+                }
+
+                this.selectedTrajectorySeq = node.seq;
+                if (this._trajectoryMapCtrl) {
+                    this._trajectoryMapCtrl.focusNode(node.seq, true);
+                }
+            },
+
+            toggleTrajectoryPlayback: function () {
+                var self = this;
+
+                if (!self._trajectoryMapCtrl) {
+                    return;
+                }
+
+                if (self.trajectoryPlaying) {
+                    self._trajectoryMapCtrl.stopPlayback();
+                    self.trajectoryPlaying = false;
+                    return;
+                }
+
+                self.trajectoryPlaying = true;
+                self._trajectoryMapCtrl.playTrajectory({
+                    onStep: function (node) {
+                        if (node) {
+                            self.selectedTrajectorySeq = node.seq;
+                        }
+                    },
+                    onComplete: function () {
+                        self.trajectoryPlaying = false;
+                    }
+                });
             },
 
             applyReidApiResponse: function (response) {
@@ -2510,9 +2856,33 @@
             }
         },
         watch: {
+            isLoggedIn: function (loggedIn) {
+                if (!loggedIn) {
+                    this.destroyMonitoringMap();
+                    this.destroyTrajectoryMap();
+                    return;
+                }
+
+                if (this.currentRoute === 'monitoring') {
+                    this.initOrUpdateMonitoringMap(false);
+                } else if (this.currentRoute === 'reid') {
+                    this.initOrUpdateTrajectoryMap(false);
+                }
+            },
             currentRoute: function (nextRoute) {
                 if (window.location.hash !== '#/' + nextRoute) {
                     window.location.hash = '#/' + nextRoute;
+                }
+
+                if (nextRoute === 'monitoring') {
+                    this.destroyTrajectoryMap();
+                    this.initOrUpdateMonitoringMap(false);
+                } else if (nextRoute === 'reid') {
+                    this.destroyMonitoringMap();
+                    this.initOrUpdateTrajectoryMap(false);
+                } else {
+                    this.destroyMonitoringMap();
+                    this.destroyTrajectoryMap();
                 }
 
                 if (!this.isRealMode) {
@@ -2525,6 +2895,35 @@
 
                 if (nextRoute === 'home') {
                     this.loadRecentRecords({ pageSize: 6 });
+                }
+            },
+            'reidState.trajectory': {
+                deep: true,
+                handler: function (nextTrajectory) {
+                    if (this.isLoggedIn && this.currentRoute === 'reid') {
+                        if (Array.isArray(nextTrajectory) && nextTrajectory.length > 0) {
+                            this.initOrUpdateTrajectoryMap(false);
+                        } else {
+                            this.destroyTrajectoryMap();
+                            this.selectedTrajectorySeq = null;
+                        }
+                    }
+                }
+            },
+            monitoringHeatmapZones: {
+                deep: true,
+                handler: function () {
+                    if (this.isLoggedIn && this.currentRoute === 'monitoring' && this._monitoringMapCtrl) {
+                        this.initOrUpdateMonitoringMap(false);
+                    }
+                }
+            },
+            monitoringCameras: {
+                deep: true,
+                handler: function () {
+                    if (this.isLoggedIn && this.currentRoute === 'monitoring' && this._monitoringMapCtrl) {
+                        this.initOrUpdateMonitoringMap(false);
+                    }
                 }
             },
             settings: {
@@ -2547,6 +2946,7 @@
             this.ensureSettingsShape();
             this.reidState = createInitialReidState(this.settings);
             this.restoreSession();
+            this.loadAmapConfigMeta();
 
             if (isPreviewModeEnabled()) {
                 this.enterPreviewMode(true);
@@ -2564,6 +2964,12 @@
                 this.selectedMonitoringTimelineIndex = Math.min(3, this.monitoringTimeline.length - 1);
             }
 
+            if (this.isLoggedIn && this.currentRoute === 'monitoring') {
+                this.initOrUpdateMonitoringMap(false);
+            } else if (this.isLoggedIn && this.currentRoute === 'reid' && this.reidState.trajectory.length > 0) {
+                this.initOrUpdateTrajectoryMap(false);
+            }
+
             if (this.isRealMode) {
                 this.loadRecentRecords({ pageSize: 6 });
                 if (this.currentRoute === 'history') {
@@ -2574,6 +2980,8 @@
         },
         beforeDestroy: function () {
             window.removeEventListener('hashchange', this.syncRouteFromHash);
+            this.destroyMonitoringMap();
+            this.destroyTrajectoryMap();
             this.clearCodeCooldown('register');
             this.clearCodeCooldown('reset');
             this.stopReidTimers();

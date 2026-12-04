@@ -505,55 +505,164 @@
                                 </div>
                             </div>
 
-                            <div class="placeholder-grid">
-                                <div class="placeholder-panel">
+                            <div class="platform-card">
+                                <div class="platform-card-header reid-map-card-header">
                                     <div>
-                                        <h3>景区热区示意图</h3>
-                                        <p>将重点区域映射到景区平面示意区块，便于快速判断当前人流热度与处置优先级。</p>
+                                        <h3>景区热区实时地图</h3>
+                                        <p class="platform-card-subtitle">基于高德地图实时呈现乌鲁木齐红山公园重点热区、人流热力分布与摄像头点位。</p>
                                     </div>
-                                    <div class="monitoring-heatmap-layout">
-                                        <div class="heatmap-schematic">
+                                    <div class="reid-map-toolbar">
+                                        <div class="reid-map-segment" role="group" aria-label="地图底图切换">
                                             <button
-                                                v-for="zone in monitoringHeatmapMap"
-                                                :key="zone.name"
                                                 type="button"
-                                                class="heatmap-region"
-                                                :class="['is-' + zone.tone, { 'is-active': selectedMonitoringZone && selectedMonitoringZone.name === zone.name }]"
-                                                :style="{ left: zone.x + '%', top: zone.y + '%', width: zone.w + '%', height: zone.h + '%' }"
-                                                @click="selectMonitoringZone(zone.name)"
+                                                class="reid-map-segment-btn"
+                                                :class="{ 'is-active': monitoringMapType === 'standard' }"
+                                                @click="setMonitoringMapType('standard')"
                                             >
-                                                <strong>{{ zone.shortName }}</strong>
-                                                <span>{{ zone.level }}%</span>
+                                                <i class="fas fa-map"></i>
+                                                <span>标准地图</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="reid-map-segment-btn"
+                                                :class="{ 'is-active': monitoringMapType === 'satellite' }"
+                                                @click="setMonitoringMapType('satellite')"
+                                            >
+                                                <i class="fas fa-satellite"></i>
+                                                <span>卫星影像</span>
                                             </button>
                                         </div>
-                                        <div class="heatmap-sidecard" v-if="selectedMonitoringZone">
-                                            <div class="heatmap-sidecard-head">
-                                                <h4>{{ selectedMonitoringZone.name }}</h4>
-                                                <span class="status-pill" :class="'is-' + selectedMonitoringZone.tone">
-                                                    <i class="fas fa-fire-flame-curved"></i>
-                                                    {{ selectedMonitoringZone.statusLabel }}
+                                        <button
+                                            type="button"
+                                            class="reid-map-toggle-btn"
+                                            :class="{ 'is-active': monitoringMapShowHeat }"
+                                            @click="toggleMonitoringHeatLayer"
+                                        >
+                                            <i class="fas fa-fire-flame-curved"></i>
+                                            <span>热力层</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="reid-map-toggle-btn"
+                                            :class="{ 'is-active': monitoringMapShowCameras }"
+                                            @click="toggleMonitoringCamerasLayer"
+                                        >
+                                            <i class="fas fa-video"></i>
+                                            <span>摄像头点位</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="reid-map-toggle-btn"
+                                            @click="fitMonitoringMap"
+                                        >
+                                            <i class="fas fa-crosshairs"></i>
+                                            <span>复位视角</span>
+                                        </button>
+                                    </div>
+                                </div>
+                                <div class="platform-card-body">
+                                    <div class="monitoring-heatmap-layout">
+                                        <div class="reid-map-column">
+                                            <div class="reid-map-stage is-monitoring">
+                                                <div ref="monitoringAmapContainer" class="reid-map-canvas"></div>
+                                                <div v-if="monitoringMapStatus === 'loading'" class="reid-map-overlay">
+                                                    <i class="fas fa-spinner fa-spin"></i>
+                                                    <strong>正在加载高德地图</strong>
+                                                    <p>正在连接高德地图服务并绘制乌鲁木齐红山公园热区与点位...</p>
+                                                </div>
+                                                <div v-else-if="monitoringMapStatus === 'error'" class="reid-map-overlay is-error">
+                                                    <i class="fas fa-map-location-dot"></i>
+                                                    <strong>高德地图暂未加载成功</strong>
+                                                    <p>{{ monitoringMapError || '请检查网络连接或高德 Web 端 Key 配置。' }}</p>
+                                                    <div class="reid-map-overlay-actions">
+                                                        <button type="button" class="primary-btn" @click="initOrUpdateMonitoringMap(true)">
+                                                            <i class="fas fa-rotate-right"></i>
+                                                            <span>重新加载</span>
+                                                        </button>
+                                                        <button type="button" class="secondary-btn" @click="navigate('settings')">
+                                                            <i class="fas fa-sliders"></i>
+                                                            <span>检查高德密钥</span>
+                                                        </button>
+                                                    </div>
+                                                </div>
+                                            </div>
+                                            <div class="reid-map-footer-bar">
+                                                <span class="reid-map-location-tag">
+                                                    <i class="fas fa-location-dot"></i>
+                                                    <span>{{ amapConfigForm.scenicName || '乌鲁木齐红山公园景区' }}</span>
                                                 </span>
-                                            </div>
-                                            <div class="detail-grid compact">
-                                                <div class="detail-item">
-                                                    <span>当前热度</span>
-                                                    <strong>{{ selectedMonitoringZone.level }}%</strong>
-                                                </div>
-                                                <div class="detail-item">
-                                                    <span>估计人数</span>
-                                                    <strong>{{ selectedMonitoringZone.visitors }} 人</strong>
+                                                <div class="reid-map-legend-inline">
+                                                    <span class="reid-map-legend-chip"><i class="reid-map-swatch is-danger"></i>高热 ≥80%</span>
+                                                    <span class="reid-map-legend-chip"><i class="reid-map-swatch is-warning"></i>拥挤 ≥60%</span>
+                                                    <span class="reid-map-legend-chip"><i class="reid-map-swatch is-info"></i>平稳 ≥35%</span>
+                                                    <span class="reid-map-legend-chip"><i class="reid-map-swatch is-neutral"></i>低热 &lt;35%</span>
+                                                    <span class="reid-map-legend-chip"><i class="fas fa-video"></i>摄像头点位</span>
                                                 </div>
                                             </div>
-                                            <p class="heatmap-sidecard-note">{{ selectedMonitoringZone.detail }}</p>
+                                        </div>
+
+                                        <div class="monitoring-map-sidebar">
+                                            <div class="heatmap-sidecard" v-if="selectedMonitoringZone">
+                                                <div class="heatmap-sidecard-head">
+                                                    <div>
+                                                        <h4>{{ selectedMonitoringZone.name }}</h4>
+                                                        <small class="heatmap-spot-subtitle">
+                                                            <i class="fas fa-map-pin"></i>
+                                                            {{ selectedMonitoringZone.parkSpot }}
+                                                        </small>
+                                                    </div>
+                                                    <span class="status-pill" :class="'is-' + selectedMonitoringZone.tone">
+                                                        <i class="fas fa-fire-flame-curved"></i>
+                                                        {{ selectedMonitoringZone.statusLabel }}
+                                                    </span>
+                                                </div>
+                                                <div class="detail-grid compact">
+                                                    <div class="detail-item">
+                                                        <span>当前热度</span>
+                                                        <strong>{{ selectedMonitoringZone.level }}%</strong>
+                                                    </div>
+                                                    <div class="detail-item">
+                                                        <span>估计人数</span>
+                                                        <strong>{{ selectedMonitoringZone.visitors }} 人</strong>
+                                                    </div>
+                                                    <div class="detail-item detail-item-full">
+                                                        <span>高德坐标（GCJ-02）</span>
+                                                        <strong>{{ selectedMonitoringZone.coordText }}</strong>
+                                                    </div>
+                                                </div>
+                                                <p class="heatmap-sidecard-note">{{ selectedMonitoringZone.detail }}</p>
+                                            </div>
+
+                                            <div class="reid-map-zone-list">
+                                                <div class="reid-map-zone-list-title">重点热区快速定位</div>
+                                                <button
+                                                    v-for="zone in monitoringHeatmapMap"
+                                                    :key="zone.name"
+                                                    type="button"
+                                                    class="reid-map-zone-list-item"
+                                                    :class="['is-' + zone.tone, { 'is-active': selectedMonitoringZone && selectedMonitoringZone.name === zone.name }]"
+                                                    @click="selectMonitoringZone(zone.name)"
+                                                >
+                                                    <div class="reid-map-zone-list-meta">
+                                                        <strong>{{ zone.name }}</strong>
+                                                        <small>{{ zone.parkSpot }}</small>
+                                                    </div>
+                                                    <span class="reid-map-zone-list-value">{{ zone.level }}%</span>
+                                                </button>
+                                            </div>
                                         </div>
                                     </div>
                                 </div>
+                            </div>
 
-                                <div class="placeholder-panel">
+                            <div class="platform-card">
+                                <div class="platform-card-header">
                                     <div>
                                         <h3>时间轴回溯区</h3>
-                                        <p>按时段查看景区估计人数变化，辅助分析高峰客流与重点观察时段。</p>
+                                        <p class="platform-card-subtitle">按时段查看景区估计人数变化，辅助分析高峰客流与重点观察时段。</p>
                                     </div>
+                                </div>
+                                <div class="platform-card-body">
                                     <div class="timeline-shell">
                                         <div class="timeline-ruler">
                                             <button
@@ -1100,49 +1209,113 @@
                                     </div>
 
                                     <div class="platform-card">
-                                        <div class="platform-card-header">
+                                        <div class="platform-card-header reid-map-card-header">
                                             <div>
                                                 <h3>轨迹展示区</h3>
-                                                <p class="platform-card-subtitle">用简易景区示意图表达最近出现点位、路径连线与当前停留位置。</p>
+                                                <p class="platform-card-subtitle">基于高德地图在乌鲁木齐红山公园真实底图上呈现最近出现点位、路径连线与当前停留位置。</p>
+                                            </div>
+                                            <div v-if="reidState.trajectory.length > 0" class="reid-map-toolbar">
+                                                <div class="reid-map-segment" role="group" aria-label="轨迹地图底图切换">
+                                                    <button
+                                                        type="button"
+                                                        class="reid-map-segment-btn"
+                                                        :class="{ 'is-active': trajectoryMapType === 'standard' }"
+                                                        @click="setTrajectoryMapType('standard')"
+                                                    >
+                                                        <i class="fas fa-map"></i>
+                                                        <span>标准</span>
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="reid-map-segment-btn"
+                                                        :class="{ 'is-active': trajectoryMapType === 'satellite' }"
+                                                        @click="setTrajectoryMapType('satellite')"
+                                                    >
+                                                        <i class="fas fa-satellite"></i>
+                                                        <span>卫星</span>
+                                                    </button>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    class="reid-map-toggle-btn"
+                                                    :class="{ 'is-active': trajectoryPlaying }"
+                                                    :disabled="reidState.trajectory.length < 2"
+                                                    @click="toggleTrajectoryPlayback"
+                                                >
+                                                    <i :class="trajectoryPlaying ? 'fas fa-stop' : 'fas fa-play'"></i>
+                                                    <span>{{ trajectoryPlaying ? '停止回放' : '轨迹回放' }}</span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="reid-map-toggle-btn"
+                                                    @click="fitTrajectoryMap"
+                                                >
+                                                    <i class="fas fa-expand"></i>
+                                                    <span>全景适配</span>
+                                                </button>
                                             </div>
                                         </div>
                                         <div class="platform-card-body">
                                             <div v-if="reidState.trajectory.length === 0">
-                                                <empty-state icon="fas fa-route" title="等待生成轨迹" description="完成识别并选择结果后，这里会展示点位节点、连线路径和当前高亮位置。"></empty-state>
+                                                <empty-state icon="fas fa-route" title="等待生成轨迹" description="完成识别并选择结果后，这里将在乌鲁木齐红山公园高德地图上展示点位节点、连线路径和当前高亮位置。"></empty-state>
                                             </div>
                                             <div v-else class="trajectory-map-shell">
-                                                <div class="trajectory-map">
-                                                    <div
-                                                        v-for="region in reidTrajectoryMap.regions"
-                                                        :key="region.name"
-                                                        class="trajectory-region"
-                                                        :style="{ left: region.x + '%', top: region.y + '%', width: region.w + '%', height: region.h + '%' }"
-                                                    >
-                                                        {{ region.shortName }}
+                                                <div class="reid-map-column">
+                                                    <div class="reid-map-stage is-trajectory">
+                                                        <div ref="trajectoryAmapContainer" class="reid-map-canvas"></div>
+                                                        <div v-if="trajectoryMapStatus === 'loading'" class="reid-map-overlay">
+                                                            <i class="fas fa-spinner fa-spin"></i>
+                                                            <strong>正在加载轨迹地图</strong>
+                                                            <p>正在渲染高德底图与目标行动轨迹...</p>
+                                                        </div>
+                                                        <div v-else-if="trajectoryMapStatus === 'error'" class="reid-map-overlay is-error">
+                                                            <i class="fas fa-route"></i>
+                                                            <strong>高德轨迹地图加载失败</strong>
+                                                            <p>{{ trajectoryMapError || '请检查网络连接或高德 Web 端 Key 配置。' }}</p>
+                                                            <div class="reid-map-overlay-actions">
+                                                                <button type="button" class="primary-btn" @click="initOrUpdateTrajectoryMap(true)">
+                                                                    <i class="fas fa-rotate-right"></i>
+                                                                    <span>重新加载</span>
+                                                                </button>
+                                                                <button type="button" class="secondary-btn" @click="navigate('settings')">
+                                                                    <i class="fas fa-sliders"></i>
+                                                                    <span>检查高德密钥</span>
+                                                                </button>
+                                                            </div>
+                                                        </div>
                                                     </div>
-                                                    <svg class="trajectory-svg" viewBox="0 0 100 100" preserveAspectRatio="none">
-                                                        <path :d="reidTrajectoryMap.pathData"></path>
-                                                    </svg>
-                                                    <div
-                                                        v-for="node in reidTrajectoryMap.nodes"
-                                                        :key="node.seq + node.timestamp"
-                                                        class="trajectory-node"
-                                                        :class="{ 'is-current': node.current }"
-                                                        :style="{ left: node.x + '%', top: node.y + '%' }"
-                                                        :title="node.cameraName + ' · ' + formatDate(node.timestamp, true)"
-                                                    >
-                                                        {{ node.seq }}
+                                                    <div class="reid-map-footer-bar">
+                                                        <span class="reid-map-location-tag">
+                                                            <i class="fas fa-route"></i>
+                                                            <span>{{ amapConfigForm.scenicName || '乌鲁木齐红山公园景区' }} · 轨迹路线</span>
+                                                        </span>
+                                                        <div class="reid-map-legend-inline">
+                                                            <span class="reid-map-legend-chip"><i class="reid-map-swatch is-info"></i>途经点位</span>
+                                                            <span class="reid-map-legend-chip"><i class="reid-map-swatch is-danger"></i>当前停留</span>
+                                                            <span class="reid-map-legend-chip"><i class="fas fa-arrow-right"></i>行进路径</span>
+                                                        </div>
                                                     </div>
                                                 </div>
                                                 <div class="trajectory-legend">
-                                                    <div v-for="node in reidState.trajectory" :key="node.seq + node.timestamp" class="trajectory-item">
+                                                    <button
+                                                        type="button"
+                                                        v-for="node in reidTrajectoryMap.nodes"
+                                                        :key="node.seq + '-' + node.timestamp"
+                                                        class="trajectory-item is-clickable"
+                                                        :class="{ 'is-active': selectedTrajectorySeq === node.seq, 'is-current': node.current }"
+                                                        @click="focusTrajectoryNode(node)"
+                                                    >
                                                         <div class="trajectory-seq">#{{ node.seq }}</div>
                                                         <div class="trajectory-meta">
-                                                            <strong>{{ node.cameraName }}</strong>
-                                                            <span>{{ node.location }}</span>
+                                                            <strong>
+                                                                {{ node.cameraName }}
+                                                                <em v-if="node.current" class="trajectory-current-tag">当前停留</em>
+                                                            </strong>
+                                                            <span>{{ node.location }} · {{ node.parkSpot }}</span>
+                                                            <small>{{ node.coordText }}</small>
                                                         </div>
                                                         <time>{{ formatDate(node.timestamp, true) }}</time>
-                                                    </div>
+                                                    </button>
                                                 </div>
                                             </div>
                                         </div>
@@ -1364,6 +1537,39 @@
                                             </div>
                                         </div>
                                     </div>
+                                    <div class="platform-card">
+                                        <div class="platform-card-header">
+                                            <div>
+                                                <h3>高德地图配置</h3>
+                                                <p class="platform-card-subtitle">用于配置乌鲁木齐景区实时监测与轨迹展示所使用的高德 Web 端（JS API 2.0）密钥。</p>
+                                            </div>
+                                            <div class="action-buttons">
+                                                <button type="button" class="ghost-btn" @click="resetAmapConfig">
+                                                    <i class="fas fa-rotate-left"></i>
+                                                    <span>恢复默认密钥</span>
+                                                </button>
+                                                <button type="button" class="primary-btn" @click="saveAmapConfig">
+                                                    <i class="fas fa-floppy-disk"></i>
+                                                    <span>保存并生效</span>
+                                                </button>
+                                            </div>
+                                        </div>
+                                        <div class="platform-card-body">
+                                            <p class="settings-note">
+                                                当前景区中心：<strong>{{ amapConfigForm.scenicName }}</strong>（乌鲁木齐市），当前密钥来源：<strong>{{ amapConfigSourceText }}</strong>。修改密钥保存后将自动刷新页面以重新加载高德 SDK。
+                                            </p>
+                                            <div class="setting-form-grid">
+                                                <div class="field-stack">
+                                                    <label for="amapKeyInput">高德 Web 端 Key</label>
+                                                    <input id="amapKeyInput" class="platform-input" v-model.trim="amapConfigForm.key" type="text" placeholder="请输入高德开放平台 Web 端 (JS API) Key">
+                                                </div>
+                                                <div class="field-stack">
+                                                    <label for="amapSecurityInput">安全密钥 securityJsCode（可选）</label>
+                                                    <input id="amapSecurityInput" class="platform-input" v-model.trim="amapConfigForm.securityJsCode" type="text" placeholder="如使用搜索/逆地理等插件可填写安全密钥">
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </div>
                                 </div>
 
                                 <div class="platform-card">
@@ -1524,6 +1730,7 @@
 
     <script src="../javascript/mock-data.js"></script>
     <script src="../javascript/platform-insights.js"></script>
+    <script src="../javascript/amap-service.js"></script>
     <script src="../javascript/reid-workbench.js"></script>
     <script src="../javascript/api-client.js"></script>
     <script src="../javascript/reid-api.js"></script>

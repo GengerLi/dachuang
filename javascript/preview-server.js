@@ -2,8 +2,11 @@ const http = require('http');
 const path = require('path');
 const fs = require('fs');
 const fsp = fs.promises;
+require('dotenv').config({ path: path.join(__dirname, '.env') });
 
 const PORT = Number(process.env.PREVIEW_PORT || 4180);
+const AMAP_KEY = (process.env.AMAP_KEY || '').trim();
+const AMAP_SECURITY_JS_CODE = (process.env.AMAP_SECURITY_JS_CODE || '').trim();
 const ROOT_DIR = path.resolve(__dirname, '..');
 const HTML_DIR = path.join(ROOT_DIR, 'html');
 const CSS_DIR = path.join(ROOT_DIR, 'css');
@@ -66,6 +69,26 @@ async function sendFile(res, filePath) {
 const server = http.createServer(async (req, res) => {
     try {
         const requestUrl = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
+
+        if (requestUrl.pathname === '/api/config/map') {
+            res.writeHead(200, {
+                'Content-Type': 'application/json; charset=utf-8',
+                'Cache-Control': 'no-store'
+            });
+            res.end(JSON.stringify({
+                success: true,
+                amap: {
+                    key: AMAP_KEY,
+                    securityJsCode: AMAP_SECURITY_JS_CODE,
+                    scenicName: '乌鲁木齐红山公园景区',
+                    city: '乌鲁木齐市',
+                    center: [87.60435, 43.80815],
+                    zoom: 16
+                }
+            }));
+            return;
+        }
+
         const filePath = resolveRequestPath(requestUrl.pathname);
 
         if (!filePath) {
